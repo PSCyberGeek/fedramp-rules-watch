@@ -1,0 +1,12 @@
+# The script uses only Python's standard library, so the GitHub Actions in the workflows
+# are the only dependencies to keep current.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      actions:
+        patterns: ["*"]

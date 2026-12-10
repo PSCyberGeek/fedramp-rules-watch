@@ -50,7 +50,7 @@ jobs:
         id: check
         env:
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
-        run: python scripts/fedwatch.py check --upstream "$RUNNER_TEMP/upstream" --issue-file "$RUNNER_TEMP/issue.md"
+        run: python scripts/fedwatch.py check --upstream "$RUNNER_TEMP/upstream" --issue-dir "$RUNNER_TEMP/issues"
 
       - name: Coming-soon preview of unreleased changes
         if: github.event_name == 'schedule' || inputs.preview
@@ -66,6 +66,9 @@ jobs:
         run: python scripts/fedwatch.py preview --upstream "$RUNNER_TEMP/upstream"
 
       - name: Commit report, feed and state
+        env:
+          # Passed through env, not pasted into the script, because it contains text from FedRAMP's file.
+          TITLE: ${{ steps.check.outputs.title || 'baseline/state update' }}
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -73,18 +76,21 @@ jobs:
           if git diff --cached --quiet; then
             echo "Nothing to commit."
           else
-            git commit -m "FedRAMP rules: ${{ steps.check.outputs.title || 'baseline/state update' }}"
+            git commit -m "FedRAMP rules: $TITLE"
             git push
           fi
 
-      - name: Open newsletter issue
+      - name: Open newsletter issue (one per changed rules file)
         if: steps.check.outputs.changed == 'true' && (github.event_name == 'schedule' || inputs.open_issue)
         env:
           GH_TOKEN: ${{ github.token }}
-          TITLE: ${{ steps.check.outputs.title }}
+          SLUGS: ${{ steps.check.outputs.slugs }}
         run: |
           gh label create rules-change --color B60205 --description "FedRAMP rules changed upstream" --force
-          gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/issue.md" --label rules-change
+          for slug in $SLUGS; do
+            gh issue create --title "$(cat "$RUNNER_TEMP/issues/$slug.title")" \
+              --body-file "$RUNNER_TEMP/issues/$slug.md" --label rules-change
+          done
 
       - name: Email newsletter
         if: steps.check.outputs.changed == 'true' || inputs.send_test_email || inputs.send_to != ''
@@ -98,4 +104,11 @@ jobs:
           MAIL_TO: ${{ inputs.send_to || vars.MAIL_TO || secrets.MAILTO }}
           SMTP_HOST: ${{ vars.SMTP_HOST }}
           SMTP_PORT: ${{ vars.SMTP_PORT }}
-        run: python scripts/fedwatch.py send-email ${{ steps.check.outputs.slug && format('--slug {0}', steps.check.outputs.slug) || '' }}
+          SLUGS: ${{ steps.check.outputs.slugs }}
+        run: |
+          # One email per changed rules file; with no change (test or send_to runs), the latest report.
+          if [ -n "$SLUGS" ]; then
+            for slug in $SLUGS; do python scripts/fedwatch.py send-email --slug "$slug"; done
+          else
+            python scripts/fedwatch.py send-email
+          fi

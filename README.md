@@ -6,6 +6,12 @@ and publishes a plain-English report of what changed: rules, definitions, Key Se
 control parameters/guidance that were **added, removed or changed**, with the rule ID and the before and after
 statement.
 
+It also watches the separate **FedRAMP 20x Phase 4 pilot overlay** (`20x-phase4-pilot-rules.json`), which
+applies only to cloud service offerings in the Phase 4 pilots. Its reports, issues and emails are labeled
+"20x Phase 4 pilot" and carry that caveat. The day the file first appears upstream, everything in it is
+reported as new. Tracked files are listed in `SOURCES` at the top of `scripts/fedwatch.py`; adding another
+one is a single entry there.
+
 **Read the archive:** https://pscybergeek.github.io/fedramp-rules-watch/ · **Subscribe:** email newsletter (ask to be added), [Atom feed](https://pscybergeek.github.io/fedramp-rules-watch/feed.xml), or *Watch → Custom → Issues* on this repo.
 
 The archive was backfilled from FedRAMP's real commit history, so it starts with every update since the
@@ -48,7 +54,9 @@ cron (daily) ─► clone FedRAMP/rules ─► compare last-processed commit wit
 - `scripts/fedwatch.py` does everything; Python standard library only, no dependencies.
 - Every record with an ID such as `VDR-CSO-DET`, `FRD-ACV`, `KSI-CNA-EIS` or `AC-06-01` is indexed wherever it
   sits in the file, so new rulesets and new scopes (`all`, `20x`, `rev5`) are picked up without code changes.
-- `state/last.json` stores the last upstream commit processed. Multiple upstream commits in a day roll up
+- `state/last.json` stores the last upstream commit processed (`state/last-20x-phase4.json` for the Phase 4
+  overlay, once it's published). Each tracked file gets its own report, issue and email; a problem with the
+  overlay never blocks the main newsletter. Multiple upstream commits in a day roll up
   into one report, with each commit linked.
 - If FedRAMP goes quiet for 45 days the job refreshes that state file so GitHub doesn't disable the schedule
   (GitHub turns off scheduled workflows after 60 days with no repository activity; FedRAMP once went 61 days
@@ -82,6 +90,9 @@ checks those branches. When one has unreleased edits that are newer than the cur
 "Coming soon" preview: the same report format, marked **Not released yet**, comparing the branch with the current
 release, with the full report attached. It re-sends only when the branch changes again. Previews go to the same
 newsletter list (`MAIL_TO`) unless a separate `PREVIEW_TO` variable is set, and are not published to the site. Run it on demand with **Run workflow → Also check FedRAMP's work-in-progress branches**.
+This covers the Phase 4 overlay too, including before its first release (the preview then lists all of it as new).
+Previews already sent are remembered in `state/preview.json`; an entry there whose `sha` matches a branch's latest
+edit holds that preview back until the branch changes again.
 
 ## Set it up in your own account
 
@@ -97,7 +108,7 @@ To start fresh instead of keeping the included archive, delete `docs/` and `stat
 git clone https://github.com/FedRAMP/rules.git /tmp/fedramp-rules && python3 scripts/fedwatch.py backfill --upstream /tmp/fedramp-rules
 ```
 
-Other commands: `check` (what the Action runs), `send-email [--slug DATE] [--preview FILE]` (send or preview a newsletter), `diff <old-ref> <new-ref>` (print Markdown for any two
+Other commands: `check` (what the Action runs), `send-email [--slug DATE] [--preview FILE]` (send or preview a newsletter), `diff <old-ref> <new-ref> [--source 20x-phase4]` (print Markdown for any two
 upstream commits), `site` (rebuild the index and feed). Tests: `python -m unittest discover -s tests`.
 
 ## Limits

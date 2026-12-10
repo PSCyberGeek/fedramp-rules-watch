@@ -2,7 +2,8 @@
 """
 fedwatch — watch the FedRAMP Consolidated Rules for changes and explain them.
 
-Reads two versions of fedramp-consolidated-rules.json from a clone of
+Reads two versions of fedramp-consolidated-rules.json (and the separate 20x Phase 4
+pilot overlay, 20x-phase4-pilot-rules.json; see SOURCES) from a clone of
 https://github.com/FedRAMP/rules, compares every rule (FRR), definition (FRD),
 Key Security Indicator (KSI) and control parameter/guidance entry (CTL), and
 writes a plain-English report of what was added, removed and changed.
@@ -41,6 +42,25 @@ STATE = ROOT / "state" / "last.json"
 SITE_URL = os.environ.get("SITE_URL", "https://pscybergeek.github.io/fedramp-rules-watch").rstrip("/")
 SITE_TITLE = "FedRAMP Rules Watch"
 
+# Every rules file the watch follows. The first is the main file; each other one gets its own
+# reports, issue and email. report_first: when the file first appears upstream, report all of it
+# as new instead of silently taking it as the baseline.
+SOURCES = [
+    {"key": "consolidated", "file": RULES_FILE, "label": "FedRAMP rules", "short": "",
+     "state": ROOT / "state" / "last.json", "slug_prefix": "", "report_first": False, "note": ""},
+    {"key": "20x-phase4", "file": "20x-phase4-pilot-rules.json", "label": "FedRAMP 20x Phase 4 pilot rules",
+     "short": "20x Phase 4 pilot", "state": ROOT / "state" / "last-20x-phase4.json", "slug_prefix": "20x-phase4-",
+     "report_first": True,
+     "note": "Pilot overlay: these rules apply only to cloud service offerings taking part in the FedRAMP 20x "
+             "Phase 4 pilots. Everyone else follows the Consolidated Rules alone."},
+]
+SOURCE_BY_KEY = {s["key"]: s for s in SOURCES}
+
+
+def source_of(rep: dict) -> dict:
+    """Reports written before Phase 4 tracking have no 'source' and are all Consolidated Rules."""
+    return SOURCE_BY_KEY.get(rep.get("source") or "consolidated", SOURCES[0])
+
 # A record key looks like VDR-CSO-DET, FRD-ACV, KSI-CNA-EIS or AC-06-01.
 RECORD_ID = re.compile(r"^[A-Z]{2,4}(?:-[A-Z0-9]{2,}){1,3}$")
 KIND = {"FRR": "Rule", "FRD": "Definition", "KSI": "Key Security Indicator", "CTL": "Control parameter/guidance"}
@@ -59,13 +79,24 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
 
 
-def load_at(repo: Path, sha: str) -> dict:
-    return json.loads(git(repo, "show", f"{sha}:{RULES_FILE}"))
+def load_at(repo: Path, sha: str | None, path: str = RULES_FILE) -> dict:
+    """The rules file at a commit; {} when there is no commit or the file doesn't exist there
+    (not published yet, or deleted), so a new or retired file diffs as all-added or all-removed."""
+    if not sha:
+        return {}
+    exists = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{sha}:{path}"], capture_output=True)
+    if exists.returncode:
+        return {}
+    return json.loads(git(repo, "show", f"{sha}:{path}"))
 
 
-def commits_touching(repo: Path, since_sha: str | None, until: str = "HEAD") -> list[dict]:
+def version_of(doc: dict) -> str:
+    return (doc.get("info") or {}).get("version", "?") if doc else "—"
+
+
+def commits_touching(repo: Path, since_sha: str | None, until: str = "HEAD", path: str = RULES_FILE) -> list[dict]:
     rng = f"{since_sha}..{until}" if since_sha else until
-    out = git(repo, "log", "--reverse", "--format=%H%x1f%cI%x1f%s", rng, "--", RULES_FILE)
+    out = git(repo, "log", "--reverse", "--format=%H%x1f%cI%x1f%s", rng, "--", path)
     rows = []
     for line in out.splitlines():
         sha, date, subject = line.split("\x1f", 2)
@@ -524,7 +555,12 @@ def headline(d: dict) -> str:
     if any(m["fields"] and any("date" in f["field"] for f in m["fields"]) for m in d["meta"]):
         bits.append("effective dates moved")
     elif d["meta"]:
-        bits.append(f"{plural(len(d['meta']), 'ruleset')} updated")
+        # A newly published file adds every ruleset (plus its file-wide info): say "added", not "updated".
+        new = [m for m in d["meta"] if m["status"] == "added"]
+        if new and all(m["status"] == "added" or m["family"] == "(all)" for m in d["meta"]):
+            bits.append(f"{plural(len(new), 'ruleset')} added")
+        else:
+            bits.append(f"{plural(len(d['meta']), 'ruleset')} updated")
     return ", ".join(bits) or "no changes"
 
 
@@ -617,11 +653,31 @@ def md_inline_diff(a: str, b: str) -> str:
     return " ".join(parts)
 
 
+def upstream_link(m: dict) -> tuple[str, str]:
+    """(link text, URL) for the upstream change; a newly published file has no 'before' to compare with."""
+    if m["from"]["sha"]:
+        return f"{m['from']['short']}…{m['to']['short']}", f"{UPSTREAM_WEB}/compare/{m['from']['sha']}...{m['to']['sha']}"
+    return f"{source_of(m)['file']} at {m['to']['short']}", f"{UPSTREAM_WEB}/blob/{m['to']['sha']}/{source_of(m)['file']}"
+
+
+def source_notes(m: dict) -> list[str]:
+    """Plain-English notes shown at the top of a report for files other than the Consolidated Rules."""
+    src, out = source_of(m), []
+    if src["note"]:
+        out.append(src["note"])
+    if not m["from"]["sha"]:
+        out.append("First time this file appears, so everything in it is listed as new.")
+    elif m["to"]["version"] == "—":
+        out.append("FedRAMP removed this file, so everything in it is listed as removed.")
+    return out
+
+
 def render_md(report: dict, link: str | None = None) -> str:
     d, m = report["diff"], report
-    L = [f"# FedRAMP rules update — {m['date']}", ""]
-    L.append(f"**Version** `{m['from']['version']}` → `{m['to']['version']}` · "
-             f"**Upstream** [{m['from']['short']}…{m['to']['short']}]({UPSTREAM_WEB}/compare/{m['from']['sha']}...{m['to']['sha']})")
+    text, url = upstream_link(m)
+    L = [f"# {source_of(m)['label']} update — {m['date']}", ""]
+    L.append(f"**Version** `{m['from']['version']}` → `{m['to']['version']}` · **Upstream** [{text}]({url})")
+    L += [f"\n> **Note:** {n}" for n in source_notes(m)]
     if link:
         L.append(f"\n[Read this report on the web]({link})")
     L += ["", "## At a glance", ""]
@@ -768,10 +824,15 @@ def page(title: str, body: str, rel: str = "") -> str:
 
 def render_html(report: dict) -> str:
     d, m = report["diff"], report
-    B = [f"<p class='muted small'>{e(m['date'])}</p><h1>{e(headline(d)).capitalize()}</h1>",
+    src = source_of(m)
+    _, up_url = upstream_link(m)
+    B = [f"<p class='muted small'>{e(m['date'])}"
+         + (f"<span class='pill substantive'>{e(src['short'])}</span>" if src["short"] else "")
+         + f"</p><h1>{e(headline(d)).capitalize()}</h1>",
          f"<p class='muted'>Version <code>{e(m['from']['version'])}</code> → <code>{e(m['to']['version'])}</code> · "
-         f"<a href='{UPSTREAM_WEB}/compare/{m['from']['sha']}...{m['to']['sha']}'>upstream diff</a> · "
+         f"<a href='{e(up_url)}'>{'upstream diff' if m['from']['sha'] else 'upstream file'}</a> · "
          f"<a href='{e(m['slug'])}.md'>Markdown</a> · <a href='{e(m['slug'])}.json'>JSON</a></p>",
+         "".join(f"<p class='glance'><strong>Note:</strong> {e(n)}</p>" for n in source_notes(m)),
          "<h2>At a glance</h2><ul class='glance'>" + "".join(f"<li>{h_md(s)}</li>" for s in glance(d)) + "</ul>"]
 
     if d["meta"]:
@@ -828,7 +889,8 @@ def render_html(report: dict) -> str:
                  + "</table></div>")
     B.append("<h2>Upstream commits</h2><ul class='small'>" + "".join(
         f"<li><a href='{e(c['url'])}'><code>{e(c['short'])}</code></a> {e(c['date'][:10])} — {e(c['subject'])}</li>" for c in m["commits"]) + "</ul>")
-    return page(f"{headline(d).capitalize()} — {m['date']} · {SITE_TITLE}", "\n".join(B), rel="../")
+    prefix = f"{src['short']}: " if src["short"] else ""
+    return page(f"{prefix}{headline(d).capitalize()} — {m['date']} · {SITE_TITLE}", "\n".join(B), rel="../")
 
 
 def load_reports() -> list[dict]:
@@ -842,15 +904,21 @@ def build_site() -> None:
     for r in reps:
         g = Counter(x["grade"] for x in r["diff"]["changed"])
         sub = g["substantive"] + len(r["diff"]["added"]) + len(r["diff"]["removed"])
+        short = source_of(r)["short"]
         rows.append(f"<a class='row card' href='reports/{e(r['slug'])}.html'><div class='small muted'>{e(r['date'])} · "
-                    f"<code>{e(r['to']['version'])}</code></div><strong>{e(headline(r['diff'])).capitalize()}</strong>"
+                    f"<code>{e(r['to']['version'])}</code>" + (f" · <strong>{e(short)}</strong>" if short else "")
+                    + f"</div><strong>{e(headline(r['diff'])).capitalize()}</strong>"
                     + (f"<span class='pill substantive'>{sub} substantive</span>" if sub else "")
                     + "".join(f"<div class='small muted'>{h_md(line)}</div>" for line in highlights(r['diff'])) + "</a>")
-    latest = reps[0]["to"] if reps else {"version": "—"}
+    main_reps = [r for r in reps if source_of(r) is SOURCES[0]]
+    latest = main_reps[0]["to"] if main_reps else {"version": "—"}
     body = (f"<h1>What changed in the FedRAMP rules</h1>"
             f"<p>A daily check of <a href='{UPSTREAM_WEB}'>FedRAMP/rules</a>, the machine-readable Consolidated Rules for 2026. "
             f"When the file changes, this site explains which rules, definitions, Key Security Indicators and control parameters were "
             f"added, removed or reworded, with the before and after text.</p>"
+            f"<p class='small muted'>It also watches the separate FedRAMP 20x Phase 4 pilot overlay "
+            f"(<code>{e(SOURCE_BY_KEY['20x-phase4']['file'])}</code>), which applies only to offerings in those pilots. "
+            f"Its reports are labeled “20x Phase 4 pilot”.</p>"
             f"<p class='small muted'>Latest version tracked: <code>{e(latest['version'])}</code> · {len(reps)} reports · "
             f"Subscribe: <a href='feed.xml'>Atom feed</a> or watch the <a href='https://github.com/PSCyberGeek/fedramp-rules-watch'>GitHub repo</a> (Issues).</p>"
             f"<h2>Reports</h2><div class='list'>{''.join(rows) or '<p>No reports yet.</p>'}</div>")
@@ -862,8 +930,10 @@ def build_site() -> None:
     for r in reps[:50]:
         url = f"{SITE_URL}/reports/{r['slug']}.html"
         updated = r["to"]["date"] if "T" in r["to"]["date"] else r["date"] + "T00:00:00Z"
-        summary = "<ul>" + "".join(f"<li>{h_md(s)}</li>" for s in glance(r["diff"])[:25]) + "</ul>"
-        entries.append(f"""<entry><title>{e(r['date'])}: {e(headline(r['diff']))}</title>
+        summary = ("".join(f"<p>{e(n)}</p>" for n in source_notes(r))
+                   + "<ul>" + "".join(f"<li>{h_md(s)}</li>" for s in glance(r["diff"])[:25]) + "</ul>")
+        short = source_of(r)["short"]
+        entries.append(f"""<entry><title>{e(r['date'])}: {e(short + ': ' if short else '')}{e(headline(r['diff']))}</title>
 <link href="{e(url)}"/><id>{e(url)}</id><updated>{e(updated)}</updated>
 <summary type="html">{e(summary)}</summary></entry>""")
     (DOCS / "feed.xml").write_text(f"""<?xml version="1.0" encoding="utf-8"?>
@@ -882,9 +952,10 @@ def render_email(rep: dict, max_items: int = 12) -> tuple[str, str, str]:
     """(subject, html, text). Inline styles only, because mail clients strip <style>."""
     d = rep["diff"]
     pv = rep.get("preview")
+    src = source_of(rep)
     url = pv["url"] if pv else f"{SITE_URL}/reports/{rep['slug']}.html"
-    subject = (f"Coming soon: unreleased FedRAMP rules changes ({headline(d)})" if pv
-               else f"FedRAMP rules {rep['to']['version']}: {headline(d)}")
+    subject = (f"Coming soon: unreleased {src['label']} changes ({headline(d)})" if pv
+               else f"{src['label']} {rep['to']['version']}: {headline(d)}")
     if pv:
         max_items = max(max_items, 25)
     ink, muted, line, accent = "#1d1f21", "#62666d", "#e3e0d8", "#0b5cad"
@@ -909,14 +980,18 @@ def render_email(rep: dict, max_items: int = 12) -> tuple[str, str, str]:
 
     H = [f"<div style='{font}color:{ink};background:#fbfaf7;padding:24px 12px'>"
          f"<div style='max-width:640px;margin:0 auto'>"
-         f"<div style='font-size:13px;color:{muted}'>FedRAMP Rules Watch · {e(rep['date'])}</div>"
+         f"<div style='font-size:13px;color:{muted}'>FedRAMP Rules Watch · {e(rep['date'])}"
+         + (f" · <strong>{e(src['short'])}</strong>" if src["short"] else "") + "</div>"
          f"<h1 style='font-size:22px;margin:6px 0 4px'>{e(headline(d)).capitalize()}</h1>"
          f"<div style='font-size:13px;color:{muted}'>Version <span style='{code}'>{e(rep['from']['version'])}</span> → "
          f"<span style='{code}'>{e(rep['to']['version'])}</span></div>"
          + (f"<div style='background:#fff3d6;color:#8a5a00;border:1px solid #f0d48a;border-radius:8px;padding:10px 14px;"
             f"margin:14px 0 0;font-size:14px'><strong>Not released yet.</strong> This is work in progress on FedRAMP's "
             f"<span style='{code}'>{e(pv['branch'])}</span> branch, compared with the current release. It can still change "
-            f"before FedRAMP publishes it. Last edited {e(pv['updated'][:10])}.</div>" if pv else ""),
+            f"before FedRAMP publishes it. Last edited {e(pv['updated'][:10])}.</div>" if pv else "")
+         + "".join(f"<div style='background:#fff;border:1px solid {line};border-left:4px solid {accent};border-radius:8px;"
+                   f"padding:10px 14px;margin:14px 0 0;font-size:14px'><strong>Note:</strong> {e(n)}</div>"
+                   for n in source_notes(rep)),
          f"<h2 style='font-size:16px;margin:22px 0 8px'>At a glance</h2>"
          f"<ul style='margin:0;padding-left:20px;line-height:1.55;font-size:14px'>"
          + "".join(f"<li style='margin:4px 0'>{md(x)}</li>" for x in glance(d)[:20]) + "</ul>"]
@@ -924,6 +999,7 @@ def render_email(rep: dict, max_items: int = 12) -> tuple[str, str, str]:
     if pv:
         T += [f"NOT RELEASED YET: work in progress on FedRAMP's {pv['branch']} branch, compared with the current release. "
               f"It can still change before FedRAMP publishes it. Last edited {pv['updated'][:10]}.", ""]
+    T += [f"NOTE: {n}" for n in source_notes(rep)] + ([""] if source_notes(rep) else [])
     T += ["AT A GLANCE"]
     T += ["- " + re.sub(r"[*`]", "", x) for x in glance(d)[:20]]
 
@@ -992,7 +1068,7 @@ def send_email(rep: dict) -> None:
     msg.set_content(text_body)
     msg.add_alternative(f"<!doctype html><html><body style='margin:0'>{html_body}</body></html>", subtype="html")
     if rep.get("preview"):
-        name = f"fedramp-rules-preview-{rep['date']}.md"
+        name = f"fedramp-rules-preview-{source_of(rep)['slug_prefix']}{rep['date']}.md"
         msg.add_attachment(render_md(rep).encode(), maintype="text", subtype="markdown", filename=name)
     host, port = os.environ.get("SMTP_HOST") or "smtp.gmail.com", int(os.environ.get("SMTP_PORT") or 465)
     with smtplib.SMTP_SSL(host, port, context=ssl.create_default_context(), timeout=30) as smtp:
@@ -1027,23 +1103,24 @@ def cmd_send_email(args) -> int:
 PREVIEW_STATE = ROOT / "state" / "preview.json"
 
 
-def file_tip(repo: Path, ref: str) -> tuple[str, str]:
+def file_tip(repo: Path, ref: str, path: str = RULES_FILE) -> tuple[str, str]:
     """(sha, ISO date) of the last commit on ref that touched the rules file."""
-    out = git(repo, "log", "-1", "--format=%H %cI", ref, "--", RULES_FILE).strip()
+    out = git(repo, "log", "-1", "--format=%H %cI", ref, "--", path).strip()
     return tuple(out.split(" ", 1)) if out else ("", "")
 
 
-def preview_candidates(repo: Path, main_ref: str) -> list[dict]:
-    """Work-in-progress branches whose rules file differs from the release and is newer than it."""
-    main_sha, main_date = file_tip(repo, main_ref)
+def preview_candidates(repo: Path, main_ref: str, path: str = RULES_FILE) -> list[dict]:
+    """Work-in-progress branches whose rules file differs from the release and is newer than it.
+    A file that isn't released at all yet (no main_sha) counts as unreleased on every branch that has it."""
+    main_sha, main_date = file_tip(repo, main_ref, path)
     out = []
     for line in git(repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin").split():
         if line in ("origin/HEAD", "origin", main_ref) or line.endswith("/HEAD"):
             continue
-        sha, date = file_tip(repo, line)
+        sha, date = file_tip(repo, line, path)
         if not sha or sha == main_sha:
             continue
-        if not git(repo, "log", "--format=%H", f"{main_ref}..{line}", "--", RULES_FILE).strip():
+        if not git(repo, "log", "--format=%H", f"{main_ref}..{line}", "--", path).strip():
             continue                       # nothing unreleased on this branch
         if date <= main_date:
             continue                       # stale branch, older than the current release
@@ -1051,40 +1128,48 @@ def preview_candidates(repo: Path, main_ref: str) -> list[dict]:
     return out
 
 
+def preview_key(src: dict, branch: str) -> str:
+    """State key; the main file keeps plain branch names so existing state still matches."""
+    return branch if src is SOURCES[0] else f"{src['key']}:{branch}"
+
+
 def cmd_preview(args) -> int:
     repo = Path(args.upstream)
     main_ref = "origin/main" if git(repo, "rev-parse", "--verify", "-q", "origin/main").strip() else "HEAD"
-    main_sha, _ = file_tip(repo, main_ref)
     state = json.loads(PREVIEW_STATE.read_text()) if PREVIEW_STATE.exists() else {}
     new_state, sent = {}, 0
-    for c in preview_candidates(repo, main_ref):
-        key = {"sha": c["sha"], "main": main_sha}
-        new_state[c["branch"]] = key
-        if state.get(c["branch"]) == key and not args.force:
-            print(f"{c['branch']}: no new edits since last preview.")
-            continue
-        try:
-            rep = make_report(repo, main_sha, c["sha"])
-        except json.JSONDecodeError:
-            print(f"{c['branch']}: rules file does not parse at {c['sha'][:7]} (mid-edit), will retry tomorrow.")
-            new_state.pop(c["branch"])
-            continue
-        if not rep:
-            print(f"{c['branch']}: differs only in ignored fields.")
-            continue
-        rep["commits"] = commits_touching(repo, main_sha, c["sha"])
-        rep["preview"] = {"branch": c["branch"], "updated": c["date"],
-                          "url": f"{UPSTREAM_WEB}/compare/{main_sha}...{c['sha']}"}
-        print(f"{c['branch']}: {headline(rep['diff'])}")
-        if args.dry_run:
-            subject, html_body, _ = render_email(rep)
-            out = Path(args.dry_run) / f"preview-{c['branch'].replace('/', '_')}.html"
-            out.write_text(f"<!doctype html><html><head><meta charset='utf-8'><title>{e(subject)}</title></head>"
-                           f"<body style='margin:0'>{html_body}</body></html>")
-            print(f"  rendered {out}")
-        else:
-            send_email(rep)
-        sent += 1
+    for src in SOURCES:
+        main_sha, _ = file_tip(repo, main_ref, src["file"])
+        for c in preview_candidates(repo, main_ref, src["file"]):
+            sk, name = preview_key(src, c["branch"]), f"{c['branch']} ({src['file']})"
+            key = {"sha": c["sha"], "main": main_sha}
+            new_state[sk] = key
+            if state.get(sk) == key and not args.force:
+                print(f"{name}: no new edits since last preview.")
+                continue
+            try:
+                rep = make_report(repo, main_sha or None, c["sha"], src)
+            except json.JSONDecodeError:
+                print(f"{name}: rules file does not parse at {c['sha'][:7]} (mid-edit), will retry tomorrow.")
+                new_state.pop(sk)
+                continue
+            if not rep:
+                print(f"{name}: differs only in ignored fields.")
+                continue
+            rep["commits"] = commits_touching(repo, main_sha or None, c["sha"], src["file"])
+            rep["preview"] = {"branch": c["branch"], "updated": c["date"],
+                              "url": (f"{UPSTREAM_WEB}/compare/{main_sha}...{c['sha']}" if main_sha
+                                      else f"{UPSTREAM_WEB}/blob/{c['sha']}/{src['file']}")}
+            print(f"{name}: {headline(rep['diff'])}")
+            if args.dry_run:
+                subject, html_body, _ = render_email(rep)
+                out = Path(args.dry_run) / f"preview-{src['slug_prefix']}{c['branch'].replace('/', '_')}.html"
+                out.write_text(f"<!doctype html><html><head><meta charset='utf-8'><title>{e(subject)}</title></head>"
+                               f"<body style='margin:0'>{html_body}</body></html>")
+                print(f"  rendered {out}")
+            else:
+                send_email(rep)
+            sent += 1
     if not args.dry_run:
         PREVIEW_STATE.parent.mkdir(parents=True, exist_ok=True)
         PREVIEW_STATE.write_text(json.dumps(new_state, indent=1) + "\n")
@@ -1094,26 +1179,30 @@ def cmd_preview(args) -> int:
 
 # ───────────────────────────── report I/O ─────────────────────────────
 
-def make_report(repo: Path, from_sha: str, to_sha: str) -> dict | None:
-    a, b = load_at(repo, from_sha), load_at(repo, to_sha)
+def make_report(repo: Path, from_sha: str | None, to_sha: str, src: dict = SOURCES[0]) -> dict | None:
+    """from_sha None means the file is new: everything in it is reported as added."""
+    a, b = load_at(repo, from_sha, src["file"]), load_at(repo, to_sha, src["file"])
     d = diff_docs(a, b)
     if is_empty(d):
         return None
     to_date = git(repo, "show", "-s", "--format=%cI", to_sha).strip()
-    from_date = git(repo, "show", "-s", "--format=%cI", from_sha).strip()
+    from_date = git(repo, "show", "-s", "--format=%cI", from_sha).strip() if from_sha else ""
     date = to_date[:10]
-    slug = date
+    slug = base = src["slug_prefix"] + date
     i = 2
     while (REPORTS / f"{slug}.json").exists() and json.loads((REPORTS / f"{slug}.json").read_text())["to"]["sha"] != to_sha:
-        slug, i = f"{date}-{i}", i + 1
-    return {
+        slug, i = f"{base}-{i}", i + 1
+    rep = {
         "slug": slug, "date": date,
-        "from": {"sha": from_sha, "short": from_sha[:7], "date": from_date, "version": (a.get("info") or {}).get("version", "?")},
-        "to": {"sha": to_sha, "short": to_sha[:7], "date": to_date, "version": (b.get("info") or {}).get("version", "?")},
-        "commits": commits_touching(repo, from_sha, to_sha),
+        "from": {"sha": from_sha or "", "short": (from_sha or "")[:7], "date": from_date, "version": version_of(a)},
+        "to": {"sha": to_sha, "short": to_sha[:7], "date": to_date, "version": version_of(b)},
+        "commits": commits_touching(repo, from_sha, to_sha, src["file"]),
         "summary": {"headline": headline(d), "glance": glance(d)},
         "diff": d,
     }
+    if src is not SOURCES[0]:
+        rep["source"] = src["key"]       # main-file reports stay exactly as before
+    return rep
 
 
 def write_report(rep: dict) -> Path:
@@ -1143,50 +1232,82 @@ def set_output(**kv) -> None:
                 fh.write(f"{k}={v}\n")
 
 
-def read_state() -> dict:
-    return json.loads(STATE.read_text()) if STATE.exists() else {}
+def read_state(path: Path = STATE) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
-def write_state(sha: str, version: str) -> None:
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps({"upstream_sha": sha, "version": version,
-                                 "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}, indent=1) + "\n")
+def write_state(sha: str, version: str, path: Path = STATE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"upstream_sha": sha, "version": version,
+                                "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}, indent=1) + "\n")
 
 
 # ───────────────────────────── commands ─────────────────────────────
 
-def cmd_check(args) -> int:
-    repo = Path(args.upstream)
-    head = git(repo, "log", "-1", "--format=%H", "--", RULES_FILE).strip()
-    state = read_state()
+def check_source(repo: Path, src: dict) -> dict | None:
+    """Compare one rules file with the last version processed; return a written report, or None."""
+    path, state_file = src["file"], src["state"]
+    head = git(repo, "log", "-1", "--format=%H", "--", path).strip()
+    state = read_state(state_file)
     last = state.get("upstream_sha")
-    if not last:
-        write_state(head, load_at(repo, head)["info"]["version"])
-        print(f"First run: baseline set to {head[:7]}. Future changes will be reported.")
-        set_output(changed="false")
-        return 0
+    if not head:
+        print(f"{path}: not published on FedRAMP's main branch yet.")
+        return None
+    if not last and not src["report_first"]:
+        write_state(head, version_of(load_at(repo, head, path)), state_file)
+        print(f"{path}: first run, baseline set to {head[:7]}. Future changes will be reported.")
+        return None
     if last == head:
-        print(f"No new commits to {RULES_FILE} since {last[:7]}.")
+        print(f"No new commits to {path} since {last[:7]}.")
         # GitHub disables scheduled workflows after 60 days without repo activity.
         # FedRAMP once went 61 days between updates, so touch the state file every 45.
         stamp = dt.datetime.fromisoformat(state.get("updated_at", "1970-01-01T00:00:00+00:00"))
         if dt.datetime.now(dt.timezone.utc) - stamp > dt.timedelta(days=45):
-            write_state(head, state.get("version", "?"))
+            write_state(head, state.get("version", "?"), state_file)
             print("Keepalive: state timestamp refreshed so the schedule stays enabled.")
+        return None
+    if not last:
+        print(f"{path}: first published upstream; reporting all of it as new.")
+    rep = make_report(repo, last or None, head, src)
+    if rep:
+        write_report(rep)           # before the state, so a failure here is retried tomorrow, not lost
+    else:
+        print(f"{path}: upstream changed, but only in ignored fields (changelog/whitespace).")
+    write_state(head, version_of(load_at(repo, head, path)), state_file)
+    return rep
+
+
+def cmd_check(args) -> int:
+    repo = Path(args.upstream)
+    reps = []
+    for src in SOURCES:
+        try:
+            rep = check_source(repo, src)
+        except json.JSONDecodeError:
+            # FedRAMP sometimes commits a file mid-edit. State is untouched, so tomorrow's run retries.
+            print(f"::warning::{src['file']} does not parse upstream right now; will retry on the next run.")
+            continue
+        except Exception as err:          # an extra file must never block the main newsletter
+            if src is SOURCES[0]:
+                raise
+            print(f"::warning::Skipped {src['file']}: {err!r}")
+            continue
+        if rep:
+            reps.append(rep)
+    if not reps:
         set_output(changed="false")
         return 0
-    rep = make_report(repo, last, head)
-    write_state(head, load_at(repo, head)["info"]["version"])
-    if not rep:
-        print("Upstream changed, but only in ignored fields (changelog/whitespace).")
-        set_output(changed="false")
-        return 0
-    write_report(rep)
     build_site()
-    Path(args.issue_file).write_text(issue_body(rep))
-    title = f"FedRAMP rules {rep['to']['version']}: {rep['summary']['headline']}"
-    print(title)
-    set_output(changed="true", slug=rep["slug"], title=title.replace("\n", " "))
+    issues = Path(args.issue_dir)
+    issues.mkdir(parents=True, exist_ok=True)
+    titles = []
+    for rep in reps:
+        title = f"{source_of(rep)['label']} {rep['to']['version']}: {rep['summary']['headline']}".replace("\n", " ")
+        (issues / f"{rep['slug']}.md").write_text(issue_body(rep))
+        (issues / f"{rep['slug']}.title").write_text(title)
+        titles.append(title)
+        print(title)
+    set_output(changed="true", slugs=" ".join(r["slug"] for r in reps), title=" · ".join(titles))
     return 0
 
 
@@ -1221,7 +1342,8 @@ def cmd_backfill(args) -> int:
 
 def cmd_diff(args) -> int:
     repo = Path(args.upstream)
-    rep = make_report(repo, git(repo, "rev-parse", args.old).strip(), git(repo, "rev-parse", args.new).strip())
+    rep = make_report(repo, git(repo, "rev-parse", args.old).strip(), git(repo, "rev-parse", args.new).strip(),
+                      SOURCE_BY_KEY[args.source])
     print(render_md(rep) if rep else "No changes.")
     return 0
 
@@ -1229,9 +1351,11 @@ def cmd_diff(args) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check"); c.add_argument("--upstream", required=True); c.add_argument("--issue-file", default="issue.md")
+    c = sub.add_parser("check"); c.add_argument("--upstream", required=True)
+    c.add_argument("--issue-dir", default="issues", help="where to write <slug>.md and <slug>.title for each new report")
     b = sub.add_parser("backfill"); b.add_argument("--upstream", required=True); b.add_argument("--since", default="2026-06-24")
     d = sub.add_parser("diff"); d.add_argument("--upstream", required=True); d.add_argument("old"); d.add_argument("new")
+    d.add_argument("--source", choices=list(SOURCE_BY_KEY), default="consolidated", help="which rules file to compare")
     sub.add_parser("site")
     m = sub.add_parser("send-email", help="email a report (latest by default); add --preview FILE to render without sending")
     m.add_argument("--slug"); m.add_argument("--preview")
